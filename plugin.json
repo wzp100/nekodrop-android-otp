@@ -1,0 +1,33 @@
+{
+  "api": 3,
+  "id": "io.github.wzp100.android-otp",
+  "name": {
+    "zh": "安卓短信验证码",
+    "en": "Android SMS OTP"
+  },
+  "description": {
+    "zh": "无需安装手机应用。通过蓝牙 MAP 检查已配对安卓手机的新短信，自动复制 4–8 位验证码。需在手机上允许消息访问，连接前的短信会跳过。",
+    "en": "Copy 4–8 digit codes from new SMS on a paired Android phone via Bluetooth MAP. Allow message access on the phone. No mobile app required. Existing messages are skipped."
+  },
+  "version": "0.1.0",
+  "kind": "integration",
+  "category": "integration",
+  "minNekodrop": "3.4.4",
+  "entry": { "type": "exe", "program": "AndroidOtp.exe" },
+  "permissions": ["bluetooth", "clipboard", "ui-bar"],
+  "settings": [
+    {
+      "key": "phone",
+      "type": "text",
+      "label": { "zh": "已配对手机的蓝牙地址", "en": "Paired phone Bluetooth address" },
+      "hint": {
+        "zh": "手机设置 → 关于本机 → 状态信息 → 蓝牙地址，例如 12:34:56:78:9A:BC。留空停止连接。",
+        "en": "Find Bluetooth address under About phone → Status, e.g. 12:34:56:78:9A:BC. Leave empty to disconnect."
+      },
+      "default": "",
+      "maxLength": 17
+    }
+  ],
+  "publisher": "wzp100",
+  "homepage": "https://github.com/wzp100/nekodrop-android-otp"
+}

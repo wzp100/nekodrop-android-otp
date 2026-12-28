@@ -1,0 +1,30 @@
+$ErrorActionPreference = 'Stop'
+Set-Location (Split-Path -Parent $PSScriptRoot)
+$manifest = Get-Content -LiteralPath plugin.json -Encoding utf8 | ConvertFrom-Json
+if (-not (Test-Path 'upstream/OtpClipboard/src/OtpClipboard.Core/OtpClipboard.Core.csproj')) {
+    throw 'Run git submodule update --init first.'
+}
+dotnet publish src/AndroidOtp.csproj -c Release -r win-x64 -o dist/native "-p:Version=$($manifest.version)"
+if ($LASTEXITCODE) { throw 'Native build failed.' }
+$asset = "$($manifest.id)-$($manifest.version).nekoplugin"
+$target = Join-Path $PWD "dist/$asset"
+$archive = [IO.Compression.ZipArchive]::new([IO.File]::Create($target), [IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($file in 'plugin.json', 'LICENSE', 'dist/native/LICENSE.TXT', 'dist/native/THIRD-PARTY-NOTICES.TXT', "dist/native/$($manifest.entry.program)") {
+        $entry = $archive.CreateEntry((Split-Path -Leaf $file))
+        $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+        $stream = $entry.Open()
+        try {
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file).Path)
+            $stream.Write($bytes, 0, $bytes.Length)
+        }
+        finally { $stream.Dispose() }
+    }
+} finally {
+    $archive.Dispose()
+}
+python tests/test_plugin.py $target
+if ($LASTEXITCODE) { throw 'Package verification failed.' }
+$digest = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+"$digest  $asset" | Set-Content -Encoding ascii -LiteralPath dist/SHA256SUMS.txt
+Write-Output "$digest  $asset"

@@ -1,0 +1,3 @@
+[submodule "upstream/OtpClipboard"]
+	path = upstream/OtpClipboard
+	url = https://github.com/wzp100/OtpClipboard.git
