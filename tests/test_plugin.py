@@ -51,6 +51,7 @@ class PluginTests(unittest.TestCase):
         data = tempfile.TemporaryDirectory()
         self.addCleanup(data.cleanup)
         self.data = Path(data.name)
+        (self.data / "options.json").write_text('{"hfp":false}')
         self.worker = subprocess.Popen([self.exe, "--data", data.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, text=True, encoding="utf-8")
         self.out = queue.Queue()
@@ -88,7 +89,8 @@ class PluginTests(unittest.TestCase):
                 page = call["page"]
                 self.assertEqual(page["schema"], "nekopage/1")
                 self.assertLessEqual(len(json.dumps(page).encode()), 65536)
-                ids = [b["id"] for section in page["sections"] for row in section["rows"] for b in row["buttons"]]
+                ids = [b["id"] for section in page["sections"] for row in section["rows"] for b in row.get("buttons", [])]
+                ids.extend(row["id"] for section in page["sections"] for row in section["rows"] if "id" in row)
                 self.assertEqual(len(ids), len(set(ids)))
                 for private in ("PRIVATE", "246810", "123456", "019283"):
                     self.assertNotIn(private, json.dumps(page))
@@ -170,7 +172,7 @@ class PluginTests(unittest.TestCase):
         self.exchange(0x83, (handle + "\0").encode("utf-16-be"), body(sms(text, kind)))
 
     def test_permissions_and_unconfigured_phone(self):
-        self.assertEqual(set(MANIFEST["permissions"]), {"bluetooth", "clipboard", "ui-bar"})
+        self.assertEqual(set(MANIFEST["permissions"]), {"bluetooth", "clipboard", "ui-bar", "notify"})
         self.assertEqual(MANIFEST["settings"][0]["default"], "")
         self.send("config", values={"phone": ""})
         self.assertEqual(self.expect("set_bar")["tone"], "warn")
@@ -401,6 +403,105 @@ class PluginTests(unittest.TestCase):
         self.send("ui_action", source="page", route=page["route"], id=button["id"])
         self.connect()
 
+    def test_hfp_indicator_position_disconnect_and_map_independence(self):
+        (self.data / "options.json").unlink()
+        self.begin()
+        self.baseline("01")
+        hfp = self.expect("rfcomm_connect")
+        self.assertEqual(hfp["address"], ADDRESS)
+        self.assertEqual(hfp["service"], SERVICE.replace("1132", "111f"))
+        self.reply(conn=61)
+        for request, response in [(b"AT+BRSF=0\r", b"+BRSF: 87"),
+                                  (b"AT+CIND=?\r", b'+CIND: ("call",(0,1)),("battchg",(0-5)),("signal",(0-5))'),
+                                  (b"AT+CIND?\r", b"+CIND: 0,4,1")]:
+            frame = self.expect("rfcomm_send")
+            self.assertEqual(frame["conn"], 61)
+            self.assertEqual(bytes.fromhex(frame["data"]), request)
+            self.reply()
+            self.send("rfcomm_data", conn=61, data=response[:5].hex())
+            self.send("rfcomm_data", conn=61, data=(response[5:] + b"\r\nOK\r\n").hex())
+        self.assertEqual(self.expect("rfcomm_close")["conn"], 61)
+        page = self.expect("set_page")["page"]
+        hint = page["sections"][0]["rows"][0]["hint"]
+        self.assertIn("4/5 格", hint)
+        self.assertNotIn("80%", hint)
+        self.send("ui_action", source="page", route=page["route"], id="hfp", checked=False)
+        self.assertNotIn("4/5 格", self.expect("set_page")["page"]["sections"][0]["rows"][0]["hint"])
+        self.check("01")
+
+    def test_hfp_failure_does_not_reconnect_map(self):
+        (self.data / "options.json").unlink()
+        self.begin()
+        self.baseline()
+        self.expect("rfcomm_connect")
+        self.reply(ok=False, error="unavailable")
+        self.assertIn("电量 未知", self.expect("set_page")["page"]["sections"][0]["rows"][0]["hint"])
+        self.check("01")
+        self.message("01", "OTP 123456")
+        self.assertEqual(self.expect("clipboard")["text"], "123456")
+
+    def test_mask_waits_for_explicit_copy_and_persists_no_code(self):
+        self.begin()
+        self.baseline()
+        page = self.expect("set_page")["page"]
+        self.send("ui_action", source="page", route=page["route"], id="mask", checked=True)
+        page = self.expect("set_page")["page"]
+        controls = {row["id"]: row for section in page["sections"] for row in section["rows"] if "id" in row}
+        self.assertTrue(controls["mask"]["checked"])
+        self.assertFalse(controls["autoCopy"]["checked"])
+        self.assertTrue(controls["autoCopy"]["disabled"])
+        self.check("01")
+        self.message("01", "PRIVATE OTP 123456")
+        notice = self.expect("notify")
+        self.assertIn("1****6", notice["title"])
+        self.assertNotIn("123456", json.dumps(notice))
+        self.reply()
+        self.expect("set_bar")
+        current = self.expect("set_page")["page"]
+        self.assertEqual(current["sections"][0]["rows"][0]["buttons"][0]["id"], "copy")
+        options = (self.data / "options.json").read_text()
+        self.assertTrue(json.loads(options)["mask"])
+        self.assertNotIn("123456", options)
+        self.send("ui_action", source="page", route=page["route"], id="copy")
+        self.send("ui_action", source="page", route=current["route"], id="copy")
+        self.assertEqual(self.expect("clipboard")["text"], "123456")
+        self.reply()
+        self.assertIn("已复制", self.expect("set_page")["page"]["message"])
+
+    def test_auto_copy_off_blocks_test_clipboard(self):
+        (self.data / "options.json").write_text('{"autoCopy":false}')
+        self.send("config", values={})
+        self.expect("set_bar")
+        self.expect("bluetooth_info")
+        self.reply(on=False)
+        page = self.expect("set_page")["page"]
+        self.send("ui_action", source="page", route=page["route"], id="test")
+        self.assertNotIn("246810", json.dumps(self.expect("notify")))
+        self.reply()
+        self.assertIn("手动复制", self.expect("set_page")["page"]["message"])
+
+    def test_mask_min_and_max_length_no_plaintext_on_test(self):
+        (self.data / "options.json").write_text('{"mask":true,"hfp":false}')
+        self.begin()
+        self.baseline("01")
+        for handle, code, hidden in [("02", "1234", "1**4"), ("03", "12345678", "1******8")]:
+            self.check(handle, "01")
+            self.message(handle, "OTP " + code)
+            notice = self.expect("notify")
+            self.assertIn(hidden, notice["title"])
+            self.assertNotIn(code, json.dumps(notice))
+            self.reply()
+            self.expect("set_bar")
+            page = self.expect("set_page")["page"]
+            self.assertIn(hidden, page["sections"][0]["rows"][0]["title"])
+            if handle == "02":
+                self.expect("set_bar", timeout=5)
+        self.send("ui_action", source="page", route=page["route"], id="test")
+        notice = self.expect("notify")
+        self.assertIn("2****0", notice["title"])
+        self.assertNotIn("246810", json.dumps(notice))
+        self.reply()
+        self.expect("set_page")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

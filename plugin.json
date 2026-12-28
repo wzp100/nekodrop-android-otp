@@ -9,12 +9,12 @@
     "zh": "在侧栏选择已配对的安卓手机，通过蓝牙 MAP 自动复制新短信中的 4–8 位验证码。手机无需安装应用，只需允许消息访问。",
     "en": "Copy 4–8 digit codes from new SMS on a paired Android phone via Bluetooth MAP. Allow message access on the phone. No mobile app required. Existing messages are skipped."
   },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "kind": "integration",
   "category": "integration",
   "minNekodrop": "3.4.4",
   "entry": { "type": "exe", "program": "AndroidOtp.exe" },
-  "permissions": ["bluetooth", "clipboard", "ui-bar"],
+  "permissions": ["bluetooth", "clipboard", "ui-bar", "notify"],
   "settings": [
     {
       "key": "phone",

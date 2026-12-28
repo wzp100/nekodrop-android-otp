@@ -4,9 +4,13 @@ using OtpClipboard.Drivers;
 
 namespace AndroidOtp;
 
-internal sealed record MonitorState(string Text, string Tone = "neutral", string? Action = null, bool Events = false);
+internal sealed record MonitorState(string Text, string Tone = "neutral", string? Action = null, bool Events = false)
+{
+    public bool Connected => Tone is "ok" or "error" && Action != null;
+}
 
-internal sealed class SmsMonitor(Host host, MapEvents events, Codes codes, Action<MonitorState> status)
+internal sealed class SmsMonitor(Host host, MapEvents events, Func<string, CancellationToken, Task<string?>> deliver,
+    Action<MonitorState> status)
 {
     private const int PollSeconds = 10;
     private readonly SemaphoreSlim pending = new(0, 1);
@@ -91,8 +95,9 @@ internal sealed class SmsMonitor(Host host, MapEvents events, Codes codes, Actio
         if (newest == null) return false;
         try
         {
-            if (!await codes.CopyAsync(newest, stop)) return false;
-            status(new("安卓短信验证码已复制 · 按 Ctrl + V 粘贴", "ok", "立即检查", live));
+            var message = await deliver(newest, stop);
+            if (message == null) return false;
+            status(new(message, "ok", "立即检查", live));
         }
         catch (Exception ex) when (!stop.IsCancellationRequested &&
                                    ex is IOException or TimeoutException or OperationCanceledException)

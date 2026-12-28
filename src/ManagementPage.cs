@@ -11,7 +11,10 @@ internal sealed class ManagementPage
     private readonly Dictionary<string, string> targets = [];
     public string Route => $"devices.{revision}";
     public Dictionary<string, MonitorState> Active { get; } = [];
+    public Dictionary<string, string> Battery { get; } = [];
     public Phone[] Devices { get; set; } = [];
+    public Preferences Options { get; set; } = new();
+    public string? MaskedCode { get; set; }
     public bool Expanded { get; set; }
     public bool Refreshing { get; set; }
     public bool Testing { get; set; }
@@ -31,6 +34,9 @@ internal sealed class ManagementPage
         revision++;
         targets.Clear();
         var sections = new JsonArray();
+        if (MaskedCode != null)
+            sections.Add(Section("新验证码", new JsonArray(Row($"验证码 {MaskedCode}", "仅在内存保留 60 秒。复制后系统通知会显示完整验证码。",
+                new JsonArray(Button("copy", "复制并显示", primary: true))))));
         if (Active.Count != 0)
         {
             var activeRows = new JsonArray();
@@ -40,7 +46,7 @@ internal sealed class ManagementPage
                 var buttons = new JsonArray();
                 if (state.Action != null) buttons.Add(Action("check", mac, state.Action, true));
                 buttons.Add(Action("disconnect", mac, "断开"));
-                activeRows.Add(Row($"{phone.Name}  ·  {state.Text.Replace("安卓短信已连接 · ", "")}", phone.Details, buttons));
+                activeRows.Add(Row($"{phone.Name}  ·  {state.Text.Replace("安卓短信已连接 · ", "")}", phone.Details(Battery.GetValueOrDefault(mac)), buttons));
             }
             sections.Add(Section("接收验证码的手机", activeRows));
         }
@@ -62,18 +68,20 @@ internal sealed class ManagementPage
         {
             var buttons = new JsonArray();
             if (Active.Count < MaxPhones) buttons.Add(Action("connect", phone.Address, "连接", true));
-            rows.Add(Row(phone.Name + (phone.Connected ? "  ·  Windows 已连接" : ""), phone.Details, buttons));
+            rows.Add(Row(phone.Name + (phone.Connected ? "  ·  Windows 已连接" : ""), phone.Details(), buttons));
         }
 
         sections.Add(Section(Expanded ? "已配对的蓝牙设备" : "已配对的手机", rows));
-        sections.Add(Section(Active.Count == 0 ? "首次连接" : "使用说明", Active.Count == 0
-            ? new JsonArray(
+        sections.Add(Section("接收设置", new JsonArray(
+            Switch("autoCopy", "自动复制验证码", Options.CopyImmediately, Options.Mask ?
+                "通知打码期间暂停自动复制，防止系统通知泄露验证码。" : "复制后按 Ctrl + V 粘贴。NekoDrop 的复制通知会显示完整验证码。", Options.Mask),
+            Switch("mask", "通知验证码打码", Options.Mask, "只显示首尾数字，如 1****6。开启后改为手动复制，复制通知会显示明文。"),
+            Switch("hfp", "通过蓝牙免提读取电量", Options.Hfp, "系统未提供百分比时，在连接和刷新时读取 0–5 格电量，不接管通话。"))));
+        if (Active.Count == 0) sections.Add(Section("首次连接",
+            new JsonArray(
                 Row("1. 在 Windows 蓝牙设置中配对安卓手机"),
                 Row("2. 选择手机，在手机上允许这台电脑访问短信", "需要支持蓝牙消息访问（MAP），无需安装应用。"),
-                Row("3. 收到新验证码后按 Ctrl + V 粘贴", "下方测试按钮会复制虚构的验证码，覆盖当前剪贴板。"))
-            : new JsonArray(
-                Row("收到新短信后自动复制验证码", "按 Ctrl + V 粘贴。重连时跳过已有短信，手机未上报电量时显示未知。"),
-                Row("优先使用事件通知", "通知不可用时自动定时检查。下方测试按钮会复制虚构的验证码。"))));
+                Row("3. 接收新短信", "优先使用事件通知，不支持时自动定时检查。下方按钮使用虚构的测试码。"))));
 
         return new()
         {
@@ -89,6 +97,10 @@ internal sealed class ManagementPage
         targets.Add(id, mac);
         return Button(id, label, primary);
     }
+
+    private static JsonNode Switch(string id, string title, bool value, string hint, bool disabled = false) =>
+        new JsonObject { ["kind"] = "switch", ["id"] = id, ["title"] = title, ["checked"] = value,
+            ["hint"] = hint, ["disabled"] = disabled };
 
     private static JsonNode Section(string title, JsonArray rows) =>
         new JsonObject { ["title"] = title, ["rows"] = rows };

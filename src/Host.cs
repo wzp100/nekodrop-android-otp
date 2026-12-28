@@ -75,14 +75,15 @@ internal sealed class Host
         finally { pending.TryRemove(id, out _); }
     }
 
-    public async Task<RfcommStream> ConnectAsync(string address, CancellationToken token)
+    public async Task<RfcommStream> ConnectAsync(string address, CancellationToken token,
+        string service = "00001132-0000-1000-8000-00805f9b34fb")
     {
         token.ThrowIfCancellationRequested();
         // Even after switching phones we need the old reply to release its RFCOMM handle.
         var reply = await CallAsync("rfcomm_connect", new()
         {
             ["address"] = address,
-            ["service"] = "00001132-0000-1000-8000-00805f9b34fb"
+            ["service"] = service
         }, CancellationToken.None);
         if (!reply.TryGetProperty("conn", out var conn) || conn.ValueKind != JsonValueKind.Number ||
             !conn.TryGetInt32(out int id) || id < 0) throw new IOException();

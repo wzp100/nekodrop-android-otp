@@ -4,7 +4,8 @@ namespace AndroidOtp;
 
 internal sealed partial record Phone(string Address, string Name, string Platform, bool IsPhone, bool Connected, int? Battery)
 {
-    public string Details => $"{Address}  ·  {Platform}  ·  电量 {(Battery is int pct ? pct + "%" : "未知")}";
+    public string Details(string? estimate = null) =>
+        $"{Address}  ·  {Platform}  ·  电量 {(Battery is int pct ? pct + "%" : estimate ?? "未知")}";
     public bool AndroidCandidate => IsPhone && Platform is "安卓候选" or "华为设备";
 
     public static Phone Manual(string address) => new(address, "已保存的手机", "系统未知", true, false, null);
