@@ -6,10 +6,10 @@
     "en": "Android SMS OTP"
   },
   "description": {
-    "zh": "无需安装手机应用。通过蓝牙 MAP 检查已配对安卓手机的新短信，自动复制 4–8 位验证码。需在手机上允许消息访问，连接前的短信会跳过。",
+    "zh": "在侧栏选择已配对的安卓手机，通过蓝牙 MAP 自动复制新短信中的 4–8 位验证码。手机无需安装应用，只需允许消息访问。",
     "en": "Copy 4–8 digit codes from new SMS on a paired Android phone via Bluetooth MAP. Allow message access on the phone. No mobile app required. Existing messages are skipped."
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "kind": "integration",
   "category": "integration",
   "minNekodrop": "3.4.4",
@@ -19,10 +19,10 @@
     {
       "key": "phone",
       "type": "text",
-      "label": { "zh": "已配对手机的蓝牙地址", "en": "Paired phone Bluetooth address" },
+      "label": { "zh": "备用蓝牙地址（选填）", "en": "Fallback Bluetooth address (optional)" },
       "hint": {
-        "zh": "手机设置 → 关于本机 → 状态信息 → 蓝牙地址，例如 12:34:56:78:9A:BC。留空停止连接。",
-        "en": "Find Bluetooth address under About phone → Status, e.g. 12:34:56:78:9A:BC. Leave empty to disconnect."
+        "zh": "优先在侧栏「安卓短信验证码」选择手机。列表中没有设备时，可填写地址，例如 12:34:56:78:9A:BC。",
+        "en": "Select a paired phone in the sidebar. If missing, enter its address, e.g. 12:34:56:78:9A:BC."
       },
       "default": "",
       "maxLength": 17

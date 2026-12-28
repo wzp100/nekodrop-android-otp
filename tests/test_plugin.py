@@ -48,13 +48,17 @@ class PluginTests(unittest.TestCase):
             cls.exe = z.extract(program, stage.name)
 
     def setUp(self):
-        self.worker = subprocess.Popen([self.exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        data = tempfile.TemporaryDirectory()
+        self.addCleanup(data.cleanup)
+        self.data = Path(data.name)
+        self.worker = subprocess.Popen([self.exe, "--data", data.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, text=True, encoding="utf-8")
         self.out = queue.Queue()
         self.pump = threading.Thread(target=self.read_calls, daemon=True)
         self.pump.start()
         self.seq = 0
         self.conn = 17
+        self.events = False
 
     def read_calls(self):
         for line in self.worker.stdout:
@@ -67,7 +71,7 @@ class PluginTests(unittest.TestCase):
             self.pump.join(1)
             self.assertEqual(self.worker.stderr.read(), "")
             for line in list(self.out.queue):
-                self.assertEqual(json.loads(line)["call"], "rfcomm_close")
+                self.assertIn(json.loads(line)["call"], {"rfcomm_close", "set_page", "bluetooth_info", "set_bar"})
         finally:
             if self.worker.poll() is None:
                 self.worker.kill()
@@ -78,8 +82,25 @@ class PluginTests(unittest.TestCase):
         self.worker.stdin.flush()
 
     def expect(self, name, timeout=3):
-        line = self.out.get(timeout=timeout)
-        call = json.loads(line)
+        while True:
+            call = json.loads(self.out.get(timeout=timeout))
+            if call["call"] == "set_page":
+                page = call["page"]
+                self.assertEqual(page["schema"], "nekopage/1")
+                self.assertLessEqual(len(json.dumps(page).encode()), 65536)
+                ids = [b["id"] for section in page["sections"] for row in section["rows"] for b in row["buttons"]]
+                self.assertEqual(len(ids), len(set(ids)))
+                for private in ("PRIVATE", "246810", "123456", "019283"):
+                    self.assertNotIn(private, json.dumps(page))
+                if name != "set_page":
+                    continue
+            if call["call"] == "bluetooth_info" and name != "bluetooth_info":
+                self.send("reply", seq=call["seq"], ok=True, on=False)
+                continue
+            if call["call"] == "rfcomm_listen" and not self.events:
+                self.send("reply", seq=call["seq"], ok=False, error="unavailable")
+                continue
+            break
         self.assertEqual(call["call"], name)
         self.assertGreater(call["seq"], self.seq)
         self.seq = call["seq"]
@@ -125,9 +146,21 @@ class PluginTests(unittest.TestCase):
         for folder in ["telecom", "msg"]:
             self.exchange(0x85, folder.encode("utf-16-be"), packet(0xA0))
         self.exchange(0x83, b"x-bt/MAP-msg-listing", listing(*handles))
+        if self.events:
+            self.assertEqual(self.expect("rfcomm_listen")["service"], SERVICE.replace("1132", "1133"))
+            self.reply(server=52)
+            self.exchange(0x82, b"x-bt/MAP-NotificationRegistration\0",
+                          packet(0xA0 if self.events == "allow" else 0xC3))
+            if self.events != "allow":
+                self.assertEqual(self.expect("rfcomm_close")["server"], 52)
         bar = self.expect("set_bar")
         self.assertEqual(bar["tone"], "ok")
         self.assertEqual(bar["actions"][0]["id"], "check")
+
+    def check_one(self, page, index, *handles):
+        row = page["sections"][0]["rows"][index]
+        self.send("ui_action", source="page", route=page["route"], id=row["buttons"][0]["id"])
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", listing(*handles))
 
     def check(self, *handles):
         self.send("ui_action", source="bar", id="check")
@@ -239,6 +272,134 @@ class PluginTests(unittest.TestCase):
         self.exchange(0x80, b"", packet(0xC3))
         self.expect("rfcomm_close")
         self.assertIn("消息访问", self.expect("set_bar")["text"])
+
+    def mns(self, request, response):
+        self.send("rfcomm_data", conn=60, data=request.hex())
+        ack = self.expect("rfcomm_send")
+        self.assertEqual(ack["conn"], 60)
+        self.assertEqual(bytes.fromhex(ack["data"]), response)
+        self.reply()
+
+    def test_incoming_events_no_timer_and_recovery(self):
+        self.events = "allow"
+        self.begin()
+        self.baseline("01")
+        self.send("rfcomm_opened", server=52, conn=59, address="12:34:56:78:9A:BE")
+        self.assertEqual(self.expect("rfcomm_close")["conn"], 59)
+        self.send("rfcomm_opened", server=52, conn=60, address=ADDRESS)
+        target = bytes.fromhex("bb582b41420c11dbb0de0800200c9a66")
+        self.mns(packet(0x80, b"\x10\0\x20\0" + packet(0x46, target)),
+                 packet(0xA0, bytes.fromhex("10002000cb00000001") + packet(0x4A, target)))
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", listing("01"))
+        self.assertIn("事件监听", self.expect("set_bar")["text"])
+        self.expect("set_page")
+        data = b'<MAP-event-report version="1.0"><event type="NewMessage" handle="02" msg_type="SMS_GSM" folder="telecom/msg/inbox"/></MAP-event-report>'
+        headers = packet(0x42, b"x-bt/MAP-event-report\0")
+        for skip in [data.replace(b"SMS_GSM", b"EMAIL"), data.replace(b"inbox", b"sent"),
+                     data.replace(b"NewMessage", b"MessageDeleted")]:
+            self.mns(packet(0x82, headers + packet(0x49, skip)), packet(0xA0))
+        with self.assertRaises(queue.Empty):
+            self.out.get(timeout=11)
+        self.mns(packet(0x02, headers + packet(0x48, data[:40])), packet(0x90))
+        self.mns(packet(0x82, packet(0x49, data[40:])), packet(0xA0))
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", listing("02", "01"))
+        self.message("02", "PRIVATE OTP 123456")
+        self.assertEqual(self.expect("clipboard")["text"], "123456")
+        self.reply()
+        self.assertIn("已复制", self.expect("set_bar")["text"])
+        self.send("rfcomm_closed", conn=60)
+        self.assertEqual(self.expect("rfcomm_close")["conn"], 60)
+        self.assertIn("10 秒", self.expect("set_bar")["text"])
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", listing("02", "01"))
+
+    def test_rejected_registration_leaves_map_usable(self):
+        self.events = "decline"
+        self.begin()
+        self.baseline()
+        self.check("a1")
+        self.message("a1", "OTP 019283")
+        self.assertEqual(self.expect("clipboard")["text"], "019283")
+
+    def test_page_test_and_stale_route(self):
+        self.send("config", values={})
+        self.expect("set_bar")
+        stale = self.expect("set_page")["page"]
+        self.expect("bluetooth_info")
+        self.reply(on=False)
+        page = self.expect("set_page")["page"]
+        self.send("ui_action", source="page", route=stale["route"], id="refresh")
+        self.send("ui_action", source="page", route=page["route"], id=page["footer"]["id"])
+        self.assertEqual(self.expect("clipboard")["text"], "246810")
+        self.reply()
+        self.assertIn("测试码已复制", self.expect("set_page")["page"]["message"])
+
+    def test_two_devices_and_saved_disconnect(self):
+        other = "12:34:56:78:9A:BD"
+        saved = self.data / "phones.txt"
+        saved.write_text(ADDRESS + "\n" + other + "\n")
+        self.begin()
+        first = self.seq
+        self.expect("set_bar")
+        self.assertEqual(self.expect("rfcomm_connect")["address"], other)
+        second = self.seq
+        self.expect("bluetooth_info")
+        self.reply(on=False)
+        page = self.expect("set_page")["page"]
+        rows = page["sections"][0]["rows"]
+        self.assertIn(ADDRESS, rows[0]["hint"])
+        self.assertIn(other, rows[1]["hint"])
+        self.send("ui_action", source="page", route=page["route"], id=rows[1]["buttons"][0]["id"])
+        self.expect("set_bar")
+        self.assertEqual(saved.read_text().splitlines(), [ADDRESS])
+        self.send("reply", seq=second, ok=True, conn=22)
+        self.assertEqual(self.expect("rfcomm_close")["conn"], 22)
+        self.seq = first
+        self.baseline()
+        self.check("02")
+        self.message("02", "OTP 019283")
+        self.assertEqual(self.expect("clipboard")["text"], "019283")
+
+    def test_two_simultaneous_inboxes_and_shared_dedup(self):
+        other = "12:34:56:78:9A:BD"
+        (self.data / "phones.txt").write_text(ADDRESS + "\n" + other + "\n")
+        self.begin()
+        first = self.seq
+        self.expect("set_bar")
+        self.assertEqual(self.expect("rfcomm_connect")["address"], other)
+        second = self.seq
+        self.expect("bluetooth_info")
+        self.reply(on=False)
+        self.expect("set_page")
+        self.seq = first
+        self.baseline("01")
+        self.conn = 26
+        self.seq = second
+        self.baseline("01")
+        page = self.expect("set_page")["page"]
+        self.check_one(page, 1, "02", "01")
+        self.message("02", "OTP 123456")
+        self.assertEqual(self.expect("clipboard")["text"], "123456")
+        self.reply()
+        self.assertIn("已复制", self.expect("set_bar")["text"])
+        page = self.expect("set_page")["page"]
+        self.conn = 17
+        self.check_one(page, 0, "02", "01")
+        self.message("02", "OTP 123456")
+        self.check_one(page, 0, "03", "02", "01")
+        self.message("03", "OTP 019283")
+        self.assertEqual(self.expect("clipboard")["text"], "019283")
+
+    def test_explicit_disconnect_overrides_legacy_config(self):
+        (self.data / "phones.txt").write_bytes(b"")
+        self.send("config", values={"phone": ADDRESS})
+        self.expect("set_bar")
+        self.expect("bluetooth_info")
+        self.reply(on=False)
+        page = self.expect("set_page")["page"]
+        self.assertEqual(page["sections"][0]["title"], "已配对的手机")
+        button = page["sections"][0]["rows"][1]["buttons"][0]
+        self.send("ui_action", source="page", route=page["route"], id=button["id"])
+        self.connect()
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PublishAot>true</PublishAot>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <InvariantGlobalization>true</InvariantGlobalization>
     <OptimizationPreference>Size</OptimizationPreference>
     <StackTraceSupport>false</StackTraceSupport>
@@ -13,9 +14,10 @@
     <Upstream>../upstream/OtpClipboard/src</Upstream>
   </PropertyGroup>
   <ItemGroup>
+    <DirectPInvoke Include="AndroidBluetooth" />
+    <NativeLibrary Include="../dist/obj/Paired.obj" />
+    <NativeLibrary Include="windowsapp.lib" />
     <ProjectReference Include="$(Upstream)/OtpClipboard.Core/OtpClipboard.Core.csproj" />
-    <Compile Include="$(Upstream)/OtpClipboard.Transport/Obex/ObexReader.cs" Link="Map/ObexReader.cs" />
-    <Compile Include="$(Upstream)/OtpClipboard.Drivers/Bluetooth/Map/MapInbox.cs" Link="Map/MapInbox.cs" />
     <Using Include="OtpClipboard.Core" />
     <Using Include="OtpClipboard.Transport" />
   </ItemGroup>

@@ -10,6 +10,7 @@ internal sealed class RfcommStream(Host host, int id) : Stream
 
     public int Id => id;
     public bool Closed => closed;
+    public Action? OnClosed { get; set; }
 
     public void Receive(string? hex)
     {
@@ -25,7 +26,7 @@ internal sealed class RfcommStream(Host host, int id) : Stream
     public void End()
     {
         closed = true;
-        frames.Writer.TryComplete();
+        if (frames.Writer.TryComplete()) OnClosed?.Invoke();
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> target, CancellationToken token = default)

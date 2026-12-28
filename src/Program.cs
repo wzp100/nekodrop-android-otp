@@ -5,12 +5,14 @@ namespace AndroidOtp;
 
 internal static class Program
 {
-    public static async Task Main()
+    public static void Main(string[] args)
     {
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
         using var stop = new CancellationTokenSource();
         var host = new Host();
-        Task? worker = null;
+        int index = Array.LastIndexOf(args, "--data");
+        string? data = index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
+        Controller? controller = null;
         try
         {
             while (Console.ReadLine() is { } line)
@@ -23,28 +25,24 @@ internal static class Program
                     switch (msg.GetProperty("do").GetString())
                     {
                         case "quit": return;
-                        case "config" when worker == null:
+                        case "config" when controller == null:
                             var address = msg.GetProperty("values").TryGetProperty("phone", out var phone)
                                 ? phone.GetString() : null;
-                            worker = new SmsMonitor(host).RunAsync(address, stop.Token);
+                            controller = new Controller(host, data, stop.Token);
+                            controller.Start(address);
+                            break;
+                        case "ui_action":
+                            controller?.Handle(msg);
                             break;
                         default: host.Dispatch(msg); break;
                     }
                 }
                 catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
                 {
-                    // Never include host frames in diagnostics. They can contain an entire SMS.
+                    // Host frames can contain an entire SMS.
                 }
             }
         }
-        finally
-        {
-            stop.Cancel();
-            if (worker != null)
-            {
-                try { await worker; }
-                catch (Exception e) when (e is OperationCanceledException or IOException) { }
-            }
-        }
+        finally { stop.Cancel(); }
     }
 }

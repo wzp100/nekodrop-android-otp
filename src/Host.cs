@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -5,54 +6,49 @@ namespace AndroidOtp;
 
 internal sealed class Host
 {
-    private sealed record Request(int Id, TaskCompletionSource<JsonElement> Completion);
-
     private int sequence;
-    private volatile Request? pending;
-    private volatile RfcommStream? active;
-    private readonly SemaphoreSlim check = new(0, 1);
+    private readonly Lock output = new();
+    private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> pending = new();
+    private readonly ConcurrentDictionary<int, RfcommStream> links = new();
+    public event Action<int, int, string>? Opened;
 
     public void Dispatch(JsonElement msg)
     {
         switch (msg.GetProperty("do").GetString())
         {
             case "reply":
-                var request = pending;
-                if (request != null && msg.GetProperty("seq").GetInt32() == request.Id)
-                    request.Completion.TrySetResult(msg.Clone());
+                if (pending.TryGetValue(msg.GetProperty("seq").GetInt32(), out var request))
+                    request.TrySetResult(msg.Clone());
                 break;
             case "rfcomm_data":
             case "rfcomm_closed":
-                var link = active;
-                if (link == null || msg.GetProperty("conn").GetInt32() != link.Id) return;
+                if (!links.TryGetValue(msg.GetProperty("conn").GetInt32(), out var link)) return;
                 if (msg.GetProperty("do").GetString() == "rfcomm_closed")
                     link.End();
                 else
                     link.Receive(msg.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.String
                         ? data.GetString() : null);
-                if (link.Closed) Wake();
                 break;
-            case "ui_action" when msg.GetProperty("source").GetString() == "bar"
-                && msg.GetProperty("id").GetString() == "check":
-                Wake();
+            case "rfcomm_opened":
+                Opened?.Invoke(msg.GetProperty("server").GetInt32(), msg.GetProperty("conn").GetInt32(),
+                    msg.GetProperty("address").GetString() ?? "");
                 break;
         }
     }
 
-    private void Wake()
+    private int Send(string name, JsonObject args, TaskCompletionSource<JsonElement>? reply = null)
     {
-        if (check.CurrentCount == 0) check.Release();
+        lock (output)
+        {
+            args["call"] = name;
+            args["seq"] = ++sequence;
+            if (reply != null) pending[sequence] = reply;
+            Console.WriteLine(args.ToJsonString());
+            return sequence;
+        }
     }
 
-    public Task WaitAsync(int seconds, CancellationToken token) =>
-        check.WaitAsync(TimeSpan.FromSeconds(seconds), token);
-
-    private void Send(string name, JsonObject args)
-    {
-        args["call"] = name;
-        args["seq"] = ++sequence;
-        Console.WriteLine(args.ToJsonString());
-    }
+    public void Render(JsonObject page) => Send("set_page", new() { ["page"] = page });
 
     public void Status(string text, string tone = "neutral", string? action = null)
     {
@@ -62,40 +58,57 @@ internal sealed class Host
         Send("set_bar", new() { ["visible"] = true, ["text"] = text, ["tone"] = tone, ["actions"] = actions });
     }
 
-    // The monitor issues one RPC at a time. Bluetooth data can arrive before the send reply.
     public async Task<JsonElement> CallAsync(string name, JsonObject args, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var request = new Request(sequence + 1, new(TaskCreationOptions.RunContinuationsAsynchronously));
-        pending = request;
+        var request = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int id = Send(name, args, request);
         try
         {
-            Send(name, args);
-            var reply = await request.Completion.Task.WaitAsync(TimeSpan.FromSeconds(35), token);
+            var reply = await request.Task.WaitAsync(TimeSpan.FromSeconds(35), token);
             if (reply.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True) return reply;
             if (reply.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String &&
                 error.GetString()!.StartsWith("permission", StringComparison.OrdinalIgnoreCase))
                 throw new UnauthorizedAccessException(name);
             throw new IOException();
         }
-        finally { pending = null; }
+        finally { pending.TryRemove(id, out _); }
     }
 
     public async Task<RfcommStream> ConnectAsync(string address, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        // Even after switching phones we need the old reply to release its RFCOMM handle.
         var reply = await CallAsync("rfcomm_connect", new()
         {
             ["address"] = address,
             ["service"] = "00001132-0000-1000-8000-00805f9b34fb"
-        }, token);
+        }, CancellationToken.None);
         if (!reply.TryGetProperty("conn", out var conn) || conn.ValueKind != JsonValueKind.Number ||
             !conn.TryGetInt32(out int id) || id < 0) throw new IOException();
-        return active = new RfcommStream(this, id);
+        lock (output)
+        {
+            if (token.IsCancellationRequested)
+            {
+                Send("rfcomm_close", new() { ["conn"] = id });
+                token.ThrowIfCancellationRequested();
+            }
+            return Attach(id);
+        }
     }
+
+    public RfcommStream Attach(int id)
+    {
+        var link = new RfcommStream(this, id);
+        if (!links.TryAdd(id, link)) throw new IOException();
+        return link;
+    }
+
+    public void Close(int id) => Send("rfcomm_close", new() { ["conn"] = id });
+    public void CloseServer(int id) => Send("rfcomm_close", new() { ["server"] = id });
 
     public void Disconnect(RfcommStream link)
     {
-        active = null;
-        Send("rfcomm_close", new() { ["conn"] = link.Id });
+        if (links.TryRemove(new KeyValuePair<int, RfcommStream>(link.Id, link))) Close(link.Id);
     }
 }
