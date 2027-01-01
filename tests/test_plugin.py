@@ -97,8 +97,7 @@ class PluginTests(unittest.TestCase):
                 if name != "set_page":
                     continue
             if call["call"] == "bluetooth_info" and name != "bluetooth_info":
-                self.send("reply", seq=call["seq"], ok=True, on=False)
-                continue
+                self.fail("Unexpected Bluetooth discovery")
             if call["call"] == "rfcomm_listen" and not self.events:
                 self.send("reply", seq=call["seq"], ok=False, error="unavailable")
                 continue
@@ -118,7 +117,26 @@ class PluginTests(unittest.TestCase):
     def begin(self):
         self.send("config", values={"phone": ADDRESS.lower().replace(":", "-")})
         self.send("look", on=False)
+        self.discovery_unavailable()
         self.connect()
+
+    def discovery_unavailable(self):
+        # Exercise the saved/manual fallback without touching Windows Bluetooth.
+        self.expect("set_bar")
+        self.expect("bluetooth_info")
+        self.reply(False, error="discovery unavailable")
+
+    def begin_pair(self):
+        other = "12:34:56:78:9A:BD"
+        (self.data / "phones.txt").write_text(ADDRESS + "\n" + other + "\n")
+        self.send("config")
+        self.discovery_unavailable()
+        self.connect()
+        first = self.seq
+        self.expect("set_bar")
+        self.assertEqual(self.expect("rfcomm_connect")["address"], other)
+        second = self.seq
+        return first, second, self.expect("set_page")["page"]
 
     def connect(self):
         self.expect("set_bar")
@@ -173,9 +191,66 @@ class PluginTests(unittest.TestCase):
 
     def test_permissions_and_unconfigured_phone(self):
         self.assertEqual(set(MANIFEST["permissions"]), {"bluetooth", "clipboard", "ui-bar", "notify"})
-        self.assertEqual(MANIFEST["settings"][0]["default"], "")
-        self.send("config", values={"phone": ""})
+        self.assertFalse(MANIFEST.get("settings"))
+        self.send("config", values={})
         self.assertEqual(self.expect("set_bar")["tone"], "warn")
+        self.expect("bluetooth_info")
+        self.reply(False, error="discovery unavailable")
+        self.expect("set_bar")
+        page = self.expect("set_page")["page"]
+        self.assertEqual(page["sections"][0]["title"], "首次连接")
+        self.assert_guide(page)
+        self.assertIn("手动添加", str(page))
+        self.assertEqual(set(self.switches(page)), {"autoCopy", "mask", "hfp"})
+
+    def switches(self, page):
+        return {row["id"]: row["checked"] for section in page["sections"] for row in section["rows"]
+                if row.get("kind") == "switch"}
+
+    def assert_guide(self, page):
+        for term in ("安卓手机", "已配对设备", "电脑", "详情", "读取短信", "共享短信", "消息访问", "无法接收"):
+            self.assertIn(term, str(page))
+
+    def test_host_permission_failure_is_not_a_phone_rejection(self):
+        self.send("config")
+        self.expect("set_bar")
+        self.expect("bluetooth_info")
+        self.reply(False, error="permission denied")
+        self.assertIn("未授予蓝牙权限", self.expect("set_bar")["text"])
+        page = self.expect("set_page")["page"]
+        self.assertIn("NekoDrop 未授予蓝牙权限", str(page))
+        self.assertNotIn("手机未允许", str(page))
+        self.assertNotIn("首次连接", str(page))
+        self.assertNotIn("手动添加", str(page))
+
+    def test_existing_phone_and_options_take_priority_over_old_setting(self):
+        options = self.data / "options.json"
+        saved = self.data / "phones.txt"
+        saved.write_text(ADDRESS + "\n")
+        options.write_text('{"mask":true,"autoCopy":true,"hfp":false}')
+        before = (saved.read_bytes(), options.read_bytes())
+        self.send("config", values={"phone": "12:34:56:78:9A:DE"})
+        self.discovery_unavailable()
+        self.connect()
+        self.baseline("01")
+        page = self.expect("set_page")["page"]
+        self.assertEqual(self.switches(page), {"autoCopy":False, "mask":True, "hfp":False})
+        self.assertEqual((saved.read_bytes(), options.read_bytes()), before)
+        self.assertNotIn("9A:DE", str(page))
+
+    def test_migrate_legacy_phone_once(self):
+        self.begin()
+        self.assertEqual((self.data / "phones.txt").read_text().splitlines(), [ADDRESS])
+
+    def test_unknown_link_failure_does_not_assert_denied(self):
+        self.begin()
+        self.reply(False, error="device unavailable")
+        self.assertIn("蓝牙配对", self.expect("set_bar")["text"])
+        page = self.expect("set_page")["page"]
+        self.assertNotIn("手机未允许", str(page))
+        self.assertIn("重新连接", str(page))
+        self.assert_guide(page)
+        self.assertNotIn("已开启，重试", str(page))
 
     def test_invalid_address_never_connects(self):
         self.send("config", values={"phone": "0:123:45:67:89:AB"})
@@ -184,7 +259,73 @@ class PluginTests(unittest.TestCase):
     def test_no_bluetooth_permission(self):
         self.begin()
         self.reply(False, error="permission denied")
-        self.assertIn("蓝牙", self.expect("set_bar")["text"])
+        bar = self.expect("set_bar")
+        self.assertIn("蓝牙", bar["text"])
+        self.assertFalse(bar["actions"])
+        blocked = self.expect("set_page")["page"]
+        self.assertNotIn("在手机上允许短信访问", str(blocked))
+        action = blocked["sections"][0]["rows"][0]["buttons"][0]
+        self.assertEqual(action["label"], "授权后重试")
+        self.send("ui_action", source="page", route=blocked["route"], id=action["id"])
+        self.connect()
+        self.baseline("01")
+
+    def test_saved_phone_waits_for_classic_bluetooth_and_refresh(self):
+        (self.data / "phones.txt").write_text(ADDRESS)
+        self.send("config")
+        self.expect("set_bar")
+        for radio, reason in [({"on": False}, "打开电脑蓝牙"), ({"on": True, "classic": False}, "经典蓝牙")]:
+            self.expect("bluetooth_info")
+            self.reply(**radio)
+            bar = self.expect("set_bar")
+            self.assertIn(reason, bar["text"])
+            self.assertFalse(bar["actions"])
+            page = self.expect("set_page")["page"]
+            self.assertEqual(page["message"], bar["text"])
+            self.assertIn(reason, str(page["sections"][0]))
+            self.assertNotIn("在手机上允许短信访问", str(page))
+            self.assertNotIn("手动添加", str(page))
+            self.send("ui_action", source="bar", id="check")
+            self.send("ui_action", source="page", route=page["route"], id="refresh")
+        self.expect("bluetooth_info")
+        self.reply(False, error="discovery unavailable")
+        self.connect()
+        self.baseline("01")
+
+    def test_discovery_denied_during_manual_entry(self):
+        self.send("config")
+        self.discovery_unavailable()
+        self.expect("set_bar")
+        page = self.expect("set_page")["page"]
+        self.send("ui_action", source="page", route=page["route"], id="refresh")
+        loading = self.expect("set_page")["page"]
+        self.expect("bluetooth_info")
+        query = self.seq
+        self.send("ui_action", source="page", route=loading["route"], id="manual")
+        form = self.expect("set_page")["page"]
+        self.send("reply", seq=query, ok=False, error="permission denied")
+        self.expect("set_bar")
+        blocked = self.expect("set_page")["page"]
+        self.assertIn("未授予蓝牙权限", str(blocked))
+        self.send("ui_action", source="page", route=form["route"], id="add", values={"address": ADDRESS})
+        self.send("ui_action", source="page", route=blocked["route"], id="mask", checked=True)
+        self.assertTrue(self.switches(self.expect("set_page")["page"])["mask"])
+        self.assertFalse((self.data / "phones.txt").exists())
+
+    def test_bluetooth_failures_have_specific_safe_hints(self):
+        self.begin()
+        for error, hint in [("the device was not found", "未找到手机"),
+                            ("the device does not offer this service (PRIVATE)", "未找到 MAP 服务"),
+                            ("timed out", "连接超时"),
+                            ("too many connections", "已达上限"),
+                            ("PRIVATE 123456", "蓝牙配对")]:
+            self.reply(False, error=error)
+            self.assertIn(hint, self.expect("set_bar")["text"])
+            page = self.expect("set_page")["page"]
+            self.assertIn(hint, str(page))
+            self.assertNotIn("手机未允许", str(page))
+            self.send("ui_action", source="bar", id="check")
+            self.connect()
 
     def test_auto_poll_new_sms_only_split_packets_dedup(self):
         self.begin()
@@ -213,8 +354,15 @@ class PluginTests(unittest.TestCase):
         self.message("05", "PRIVATE 验证码 123456789")
         self.assertEqual(self.expect("clipboard")["text"], "246810")
         self.reply(False, error="permission: clipboard")
-        self.expect("rfcomm_close")
         self.assertIn("剪贴板", self.expect("set_bar")["text"])
+        page = self.expect("set_page")["page"]
+        self.send("ui_action", source="page", route=page["route"], id="autoCopy", checked=False)
+        self.expect("set_page")
+        self.send("ui_action", source="bar", id="check")
+        self.expect("set_bar")
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", listing("06", "05"))
+        self.message("06", "OTP 019283")
+        self.assertEqual(self.expect("notify")["title"], "收到新验证码")
 
     def test_non_sms_and_no_match_are_ignored(self):
         self.begin()
@@ -274,6 +422,35 @@ class PluginTests(unittest.TestCase):
         self.exchange(0x80, b"", packet(0xC3))
         self.expect("rfcomm_close")
         self.assertIn("消息访问", self.expect("set_bar")["text"])
+        page = self.expect("set_page")["page"]
+        self.assert_guide(page)
+        self.assertIn("拒绝", str(page))
+        retry = page["sections"][0]["rows"][0]["buttons"][0]
+        self.assertEqual(retry["label"], "已开启，重试")
+        with self.assertRaises(queue.Empty):
+            self.out.get(timeout=5.5)
+        self.send("ui_action", source="page", route=page["route"], id=retry["id"])
+        self.connect()
+        self.conn += 1
+        self.baseline("04", "03")
+        connected = self.expect("set_page")["page"]
+        self.assertNotIn("曾拒绝", str(connected))
+        self.assertNotIn("首次连接", str(connected))
+        self.check("04", "03")
+        self.check("05", "04", "03")
+        self.message("05", "测试验证码 019283")
+        self.assertEqual(self.expect("clipboard")["text"], "019283")
+        self.reply()
+        self.expect("set_bar")
+
+    def test_permission_revoked_on_listing_stops_before_reading_body(self):
+        self.begin()
+        self.baseline("01")
+        self.send("ui_action", source="bar", id="check")
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", packet(0xC1))
+        self.expect("rfcomm_close")
+        self.assertEqual(self.expect("set_bar")["tone"], "warn")
+        self.assert_guide(self.expect("set_page")["page"])
 
     def mns(self, request, response):
         self.send("rfcomm_data", conn=60, data=request.hex())
@@ -281,6 +458,55 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(ack["conn"], 60)
         self.assertEqual(bytes.fromhex(ack["data"]), response)
         self.reply()
+
+    def test_rejection_packet_survives_immediate_transport_close(self):
+        self.begin()
+        self.reply(conn=self.conn)
+        self.expect("set_bar")
+        self.expect("rfcomm_send")
+        self.send("rfcomm_data", conn=self.conn, data=packet(0xC3).hex())
+        self.send("rfcomm_closed", conn=self.conn)
+        self.reply()
+        self.expect("rfcomm_close")
+        bar = self.expect("set_bar")
+        self.assertIn("未允许", bar["text"])
+        self.assertFalse(bar["actions"])
+        self.assertIn("已开启，重试", str(self.expect("set_page")["page"]))
+
+    def test_gap_in_listing_does_not_fetch_old_bodies(self):
+        self.begin()
+        self.baseline("02", "01")
+        self.check()
+        self.check("02", "01")
+        self.check("01")
+        self.check("02", "01")
+        self.check("11", "10")
+        self.check("12", "11", "10")
+        self.message("12", "OTP 019283")
+        self.assertEqual(self.expect("clipboard")["text"], "019283")
+
+    def test_revoked_access_clears_pending_and_stale_copy(self):
+        (self.data / "options.json").write_text('{"hfp":false,"mask":true}')
+        self.begin()
+        self.baseline("01")
+        self.check("02", "01")
+        self.message("02", "OTP 123456")
+        self.expect("notify")
+        self.reply()
+        self.expect("set_bar")
+        before = self.expect("set_page")["page"]
+        self.assertIn("1****6", str(before["sections"][0]))
+        self.send("ui_action", source="bar", id="check")
+        self.expect("set_bar")
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", packet(0xC1))
+        self.expect("rfcomm_close")
+        self.expect("set_bar")
+        page = self.expect("set_page")["page"]
+        self.assertNotIn("新验证码", [section["title"] for section in page["sections"]])
+        self.assertNotIn("复制并显示", str(page))
+        self.send("ui_action", source="page", route=before["route"], id="copy")
+        self.send("ui_action", source="page", route=page["route"], id="mask", checked=False)
+        self.assertFalse(self.switches(self.expect("set_page")["page"])["mask"])
 
     def test_incoming_events_no_timer_and_recovery(self):
         self.events = "allow"
@@ -328,6 +554,7 @@ class PluginTests(unittest.TestCase):
         stale = self.expect("set_page")["page"]
         self.expect("bluetooth_info")
         self.reply(on=False)
+        self.expect("set_bar")
         page = self.expect("set_page")["page"]
         self.send("ui_action", source="page", route=stale["route"], id="refresh")
         self.send("ui_action", source="page", route=page["route"], id=page["footer"]["id"])
@@ -338,15 +565,7 @@ class PluginTests(unittest.TestCase):
     def test_two_devices_and_saved_disconnect(self):
         other = "12:34:56:78:9A:BD"
         saved = self.data / "phones.txt"
-        saved.write_text(ADDRESS + "\n" + other + "\n")
-        self.begin()
-        first = self.seq
-        self.expect("set_bar")
-        self.assertEqual(self.expect("rfcomm_connect")["address"], other)
-        second = self.seq
-        self.expect("bluetooth_info")
-        self.reply(on=False)
-        page = self.expect("set_page")["page"]
+        first, second, page = self.begin_pair()
         rows = page["sections"][0]["rows"]
         self.assertIn(ADDRESS, rows[0]["hint"])
         self.assertIn(other, rows[1]["hint"])
@@ -361,23 +580,60 @@ class PluginTests(unittest.TestCase):
         self.message("02", "OTP 019283")
         self.assertEqual(self.expect("clipboard")["text"], "019283")
 
-    def test_two_simultaneous_inboxes_and_shared_dedup(self):
-        other = "12:34:56:78:9A:BD"
-        (self.data / "phones.txt").write_text(ADDRESS + "\n" + other + "\n")
-        self.begin()
-        first = self.seq
-        self.expect("set_bar")
-        self.assertEqual(self.expect("rfcomm_connect")["address"], other)
-        second = self.seq
-        self.expect("bluetooth_info")
-        self.reply(on=False)
-        self.expect("set_page")
+    def connected_pair(self):
+        first, second, _ = self.begin_pair()
         self.seq = first
         self.baseline("01")
         self.conn = 26
         self.seq = second
         self.baseline("01")
+        return self.expect("set_page")["page"]
+
+    def test_bar_check_skips_rejected_phone_and_preserves_other_pending(self):
+        (self.data / "options.json").write_text('{"hfp":false,"mask":true}')
+        page = self.connected_pair()
+        self.check_one(page, 1, "02", "01")
+        self.message("02", "OTP 123456")
+        self.expect("notify")
+        self.reply()
+        self.expect("set_bar")
         page = self.expect("set_page")["page"]
+        button = page["sections"][1]["rows"][0]["buttons"][0]["id"]
+        self.conn = 17
+        self.send("ui_action", source="page", route=page["route"], id=button)
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", packet(0xC3))
+        self.expect("rfcomm_close")
+        self.expect("set_bar")
+        rejected = self.expect("set_page")["page"]
+        self.assertIn("已开启，重试", str(rejected))
+        self.assertIn("1****6", str(rejected["sections"][0]))
+        self.conn = 26
+        self.send("ui_action", source="bar", id="check")
+        self.expect("set_bar")
+        self.exchange(0x83, b"x-bt/MAP-msg-listing", listing("02", "01"))
+        self.check("02", "01")
+
+    def test_mask_applies_to_queued_copy_from_second_device(self):
+        page = self.connected_pair()
+        self.check_one(page, 1, "02", "01")
+        self.message("02", "OTP 123456")
+        first = self.expect("clipboard")["seq"]
+        self.conn = 17
+        self.check_one(page, 0, "02", "01")
+        self.message("02", "OTP 019283")
+        self.send("ui_action", source="page", route=page["route"], id="mask", checked=True)
+        self.assertTrue(self.switches(self.expect("set_page")["page"])["mask"])
+        self.send("reply", seq=first, ok=True)
+        while True:
+            msg = json.loads(self.out.get(timeout=3))
+            if msg["call"] in ("set_bar", "set_page"):
+                continue
+            self.assertEqual(msg["call"], "notify")
+            self.assertIn("0****3", msg["title"])
+            break
+
+    def test_two_simultaneous_inboxes_and_shared_dedup(self):
+        page = self.connected_pair()
         self.check_one(page, 1, "02", "01")
         self.message("02", "OTP 123456")
         self.assertEqual(self.expect("clipboard")["text"], "123456")
@@ -391,17 +647,67 @@ class PluginTests(unittest.TestCase):
         self.message("03", "OTP 019283")
         self.assertEqual(self.expect("clipboard")["text"], "019283")
 
+    def test_address_form_keeps_partial_mac_but_never_echoes_short_codes(self):
+        self.send("config")
+        self.discovery_unavailable()
+        self.expect("set_bar")
+        page = self.expect("set_page")["page"]
+        self.send("ui_action", source="page", route=page["route"], id="manual")
+        form = self.expect("set_page")["page"]
+        for address, expected in [("246810", ""), (ADDRESS[:-1], ADDRESS[:-1]), ("PRIVATE test", "")]:
+            self.send("ui_action", source="page", route=form["route"], id="add", values={"address": address})
+            form = self.expect("set_page")["page"]
+            self.assertEqual(form["sections"][0]["rows"][0]["value"], expected)
+        self.send("ui_action", source="page", route=form["route"], id="cancel")
+        self.assert_guide(self.expect("set_page")["page"])
+        self.assertFalse((self.data / "phones.txt").exists())
+
+    def test_radio_revocation_stops_live_session_but_keeps_selection(self):
+        self.begin()
+        self.baseline("01")
+        page = self.expect("set_page")["page"]
+        self.send("ui_action", source="page", route=page["route"], id="refresh")
+        self.expect("bluetooth_info")
+        self.reply(False, error="permission denied")
+        frames = {}
+        for _ in range(3):
+            msg = json.loads(self.out.get(timeout=3))
+            frames[msg["call"]] = msg
+        self.assertEqual(frames["rfcomm_close"]["conn"], self.conn)
+        self.assertIn("未授予蓝牙权限", frames["set_bar"]["text"])
+        blocked = frames["set_page"]["page"]
+        self.assertNotIn("立即检查", str(blocked))
+        self.assertEqual((self.data / "phones.txt").read_text().splitlines(), [ADDRESS])
+        self.send("ui_action", source="page", route=blocked["route"], id="refresh")
+        self.expect("bluetooth_info")
+        self.reply(False, error="discovery unavailable")
+        self.connect()
+        self.conn += 1
+        self.baseline("02", "01")
+        self.check("02", "01")
+        self.check("02", "01")
+
     def test_explicit_disconnect_overrides_legacy_config(self):
         (self.data / "phones.txt").write_bytes(b"")
         self.send("config", values={"phone": ADDRESS})
+        self.discovery_unavailable()
         self.expect("set_bar")
-        self.expect("bluetooth_info")
-        self.reply(on=False)
         page = self.expect("set_page")["page"]
-        self.assertEqual(page["sections"][0]["title"], "已配对的手机")
-        button = page["sections"][0]["rows"][1]["buttons"][0]
-        self.send("ui_action", source="page", route=page["route"], id=button["id"])
+        self.assertEqual((self.data / "phones.txt").read_bytes(), b"")
+        self.assertNotIn(ADDRESS, str(page))
+        self.assertIn("手动添加", str(page))
+        self.send("ui_action", source="page", route=page["route"], id="manual")
+        form = self.expect("set_page")["page"]
+        self.assertIn("蓝牙地址", str(form))
+        self.send("ui_action", source="page", route=form["route"], id="add", values={"address": "FF" * 6})
+        error = self.expect("set_page")["page"]
+        self.assertIn("有效", error["message"])
+        self.assertEqual((self.data / "phones.txt").read_bytes(), b"")
+        self.send("ui_action", source="page", route=error["route"], id="add",
+                  values={"address": ADDRESS.lower().replace(":", "-")})
         self.connect()
+        self.expect("set_page")
+        self.assertEqual((self.data / "phones.txt").read_text().splitlines(), [ADDRESS])
 
     def test_hfp_indicator_position_disconnect_and_map_independence(self):
         (self.data / "options.json").unlink()
@@ -474,6 +780,7 @@ class PluginTests(unittest.TestCase):
         self.expect("set_bar")
         self.expect("bluetooth_info")
         self.reply(on=False)
+        self.expect("set_bar")
         page = self.expect("set_page")["page"]
         self.send("ui_action", source="page", route=page["route"], id="test")
         self.assertNotIn("246810", json.dumps(self.expect("notify")))

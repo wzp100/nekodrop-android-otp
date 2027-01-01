@@ -4,9 +4,23 @@ using System.Text.Json.Nodes;
 
 namespace AndroidOtp;
 
+internal sealed class BluetoothConnectionException(string reason) : IOException(reason)
+{
+    public static BluetoothConnectionException? FromHost(string error) => error switch
+    {
+        "the device was not found" => new("未找到手机，请确认已配对且手机在附近"),
+        "timed out" => new("连接超时，请确认手机蓝牙已打开并靠近电脑"),
+        "too many connections" => new("蓝牙连接数已达上限，请先断开不用的设备"),
+        _ when error.StartsWith("the device does not offer this service (", StringComparison.Ordinal)
+            => new("未找到 MAP 服务，请检查手机的短信共享和 MAP 支持"),
+        _ => null
+    };
+}
+
 internal sealed class Host
 {
     private int sequence;
+    private bool finished;
     private readonly Lock output = new();
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> pending = new();
     private readonly ConcurrentDictionary<int, RfcommStream> links = new();
@@ -40,11 +54,26 @@ internal sealed class Host
     {
         lock (output)
         {
+            if (finished)
+            {
+                reply?.TrySetCanceled();
+                return 0;
+            }
             args["call"] = name;
             args["seq"] = ++sequence;
             if (reply != null) pending[sequence] = reply;
             Console.WriteLine(args.ToJsonString());
             return sequence;
+        }
+    }
+
+    public void Finish()
+    {
+        // Do not let process exit truncate an in-flight JSON line.
+        lock (output)
+        {
+            finished = true;
+            Console.Out.Flush();
         }
     }
 
@@ -67,9 +96,14 @@ internal sealed class Host
         {
             var reply = await request.Task.WaitAsync(TimeSpan.FromSeconds(35), token);
             if (reply.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True) return reply;
-            if (reply.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String &&
-                error.GetString()!.StartsWith("permission", StringComparison.OrdinalIgnoreCase))
-                throw new UnauthorizedAccessException(name);
+            if (reply.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                string reason = error.GetString()!;
+                if (reason.StartsWith("permission", StringComparison.OrdinalIgnoreCase))
+                    throw new UnauthorizedAccessException(name);
+                if (name == "rfcomm_connect" && BluetoothConnectionException.FromHost(reason) is { } known)
+                    throw known;
+            }
             throw new IOException();
         }
         finally { pending.TryRemove(id, out _); }

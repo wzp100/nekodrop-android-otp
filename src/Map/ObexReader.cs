@@ -3,6 +3,8 @@ using System.Text;
 
 namespace OtpClipboard.Transport;
 
+internal sealed class MessageAccessDeniedException : IOException;
+
 internal sealed class ObexReader(Stream input, Stream output)
 {
     private byte[] _connection = [];
@@ -63,7 +65,10 @@ internal sealed class ObexReader(Stream input, Stream output)
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         await output.WriteAsync(Header(op, data), deadline.Token);
         await output.FlushAsync(deadline.Token);
-        return await ReadPacketAsync(input, deadline.Token);
+        var response = await ReadPacketAsync(input, deadline.Token);
+        // Notification registration may be denied even when reading messages is allowed.
+        if (op != 0x82 && response.Code is 0xC1 or 0xC3) throw new MessageAccessDeniedException();
+        return response;
     }
 
     internal static async Task<(byte Code, byte[] Data)> ReadPacketAsync(Stream stream, CancellationToken token)

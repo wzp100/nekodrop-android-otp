@@ -44,9 +44,11 @@ internal sealed class MapInbox(Stream input, Stream output)
             .Where(h => h.Length is > 0 and <= 16 && h.All(Uri.IsHexDigit))
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(20).ToArray();
         var old = _previous;
+        // A temporarily empty or truncated page must not erase the last known SMS boundary.
+        if (old != null && handles.All(old.Contains)) return [];
         _previous = new(handles, StringComparer.OrdinalIgnoreCase);
-        // 仅处理最新一段，避免删除短信使旧条目重新进入分页窗口。
-        return old is null ? [] : handles.TakeWhile(h => !old.Contains(h)).Reverse().ToArray();
+        if (old == null || (old.Count > 0 && !old.Overlaps(handles))) return [];
+        return handles.TakeWhile(h => !old.Contains(h)).Reverse().ToArray();
     }
 
     private static string ReadSms(byte[] data)

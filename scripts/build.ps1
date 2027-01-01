@@ -1,3 +1,5 @@
+param([string]$OutputDirectory = 'dist')
+
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $manifest = Get-Content -LiteralPath plugin.json -Encoding utf8 | ConvertFrom-Json
@@ -13,8 +15,11 @@ if ($LASTEXITCODE) { throw 'Bluetooth discovery build failed.' }
 dotnet publish src/AndroidOtp.csproj -c Release -r win-x64 -o dist/native "-p:Version=$($manifest.version)"
 if ($LASTEXITCODE) { throw 'Native build failed.' }
 $asset = "$($manifest.id)-$($manifest.version).nekoplugin"
-$target = Join-Path $PWD "dist/$asset"
-$archive = [IO.Compression.ZipArchive]::new([IO.File]::Create($target), [IO.Compression.ZipArchiveMode]::Create)
+$output = New-Item -ItemType Directory -Path $OutputDirectory -Force
+$target = Join-Path $output.FullName $asset
+$checksum = Join-Path $output.FullName 'SHA256SUMS.txt'
+$staged = Join-Path $output.FullName "$asset.pending"
+$archive = [IO.Compression.ZipArchive]::new([IO.File]::Create($staged), [IO.Compression.ZipArchiveMode]::Create)
 try {
     foreach ($file in 'plugin.json', 'LICENSE', 'dist/native/LICENSE.TXT', 'dist/native/THIRD-PARTY-NOTICES.TXT', "dist/native/$($manifest.entry.program)") {
         $entry = $archive.CreateEntry((Split-Path -Leaf $file))
@@ -29,8 +34,9 @@ try {
 } finally {
     $archive.Dispose()
 }
-python tests/test_plugin.py $target
+python tests/test_plugin.py $staged
 if ($LASTEXITCODE) { throw 'Package verification failed.' }
+[IO.File]::Move($staged, $target, $true)
 $digest = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
-"$digest  $asset" | Set-Content -Encoding ascii -LiteralPath dist/SHA256SUMS.txt
+"$digest  $asset" | Set-Content -Encoding ascii -LiteralPath $checksum
 Write-Output "$digest  $asset"

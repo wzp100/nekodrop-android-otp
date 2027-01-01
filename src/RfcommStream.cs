@@ -31,7 +31,8 @@ internal sealed class RfcommStream(Host host, int id) : Stream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> target, CancellationToken token = default)
     {
-        if (closed || target.IsEmpty) return 0;
+        // A phone can close immediately after sending its final OBEX response.
+        if (target.IsEmpty) return 0;
         if (rest.IsEmpty)
         {
             if (!await frames.Reader.WaitToReadAsync(token) || !frames.Reader.TryRead(out var next)) return 0;

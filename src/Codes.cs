@@ -4,8 +4,7 @@ namespace AndroidOtp;
 
 internal sealed class Codes(Host host)
 {
-    private readonly SemaphoreSlim writing = new(1);
-    private readonly Dictionary<string, long> recent = [];
+    private readonly HashSet<string> recent = [];
     private static readonly Regex[] Rules = OtpRule.Defaults().Where(r => r.Enabled)
         .Select(r => new Regex(r.Pattern, RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50))).ToArray();
 
@@ -26,19 +25,25 @@ internal sealed class Codes(Host host)
 
     public async Task<bool> CopyAsync(string code, CancellationToken token, bool test = false)
     {
-        await writing.WaitAsync(token);
-        try
+        if (!test)
         {
-            long now = Environment.TickCount64;
-            foreach (var item in recent)
-                if (now - item.Value >= 90_000) recent.Remove(item.Key);
-            if (!test && recent.ContainsKey(code)) return false;
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(5));
-            await host.CallAsync("clipboard", new() { ["text"] = code }, deadline.Token);
-            if (!test) recent[code] = Environment.TickCount64;
-            return true;
+            lock (recent)
+                if (recent.Contains(code)) return false;
         }
-        finally { writing.Release(); }
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        await host.CallAsync("clipboard", new() { ["text"] = code }, deadline.Token);
+        if (!test)
+        {
+            lock (recent) recent.Add(code);
+            _ = ForgetAsync(code);
+        }
+        return true;
+    }
+
+    private async Task ForgetAsync(string code)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(90));
+        lock (recent) recent.Remove(code);
     }
 }

@@ -26,7 +26,8 @@ internal static class Program
                     {
                         case "quit": return;
                         case "config" when controller == null:
-                            var address = msg.GetProperty("values").TryGetProperty("phone", out var phone)
+                            var address = msg.TryGetProperty("values", out var values) && values.ValueKind == JsonValueKind.Object &&
+                                values.TryGetProperty("phone", out var phone) && phone.ValueKind == JsonValueKind.String
                                 ? phone.GetString() : null;
                             controller = new Controller(host, data, stop.Token);
                             controller.Start(address);
@@ -43,6 +44,10 @@ internal static class Program
                 }
             }
         }
-        finally { stop.Cancel(); }
+        finally
+        {
+            stop.Cancel();
+            host.Finish();
+        }
     }
 }

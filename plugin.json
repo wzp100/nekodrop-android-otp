@@ -9,25 +9,12 @@
     "zh": "在侧栏选择已配对的安卓手机，通过蓝牙 MAP 自动复制新短信中的 4–8 位验证码。手机无需安装应用，只需允许消息访问。",
     "en": "Copy 4–8 digit codes from new SMS on a paired Android phone via Bluetooth MAP. Allow message access on the phone. No mobile app required. Existing messages are skipped."
   },
-  "version": "0.3.0",
+  "version": "0.3.2",
   "kind": "integration",
   "category": "integration",
   "minNekodrop": "3.4.4",
   "entry": { "type": "exe", "program": "AndroidOtp.exe" },
   "permissions": ["bluetooth", "clipboard", "ui-bar", "notify"],
-  "settings": [
-    {
-      "key": "phone",
-      "type": "text",
-      "label": { "zh": "备用蓝牙地址（选填）", "en": "Fallback Bluetooth address (optional)" },
-      "hint": {
-        "zh": "优先在侧栏「安卓短信验证码」选择手机。列表中没有设备时，可填写地址，例如 12:34:56:78:9A:BC。",
-        "en": "Select a paired phone in the sidebar. If missing, enter its address, e.g. 12:34:56:78:9A:BC."
-      },
-      "default": "",
-      "maxLength": 17
-    }
-  ],
   "publisher": "wzp100",
   "homepage": "https://github.com/wzp100/nekodrop-android-otp"
 }
